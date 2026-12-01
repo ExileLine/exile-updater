@@ -1,91 +1,42 @@
 # exile-updater
 
-用于初始化 `FastAPI` 项目骨架的 CLI 脚本仓库。
-
-## 用法
-
-- 安装uv
-
-    ```bash
-    pip install uv
-    ```
-- 构建项目
-
-    ```bash
-    chmod +x init_fastapi_project.sh
-    ./init_fastapi_project.sh --name exile_updater --author yangyuexiong --target /tmp/demo
-    ```
-
-- 安装依赖
-    ```bash
-    uv sync
-    ```    
-
-- 配置(如未准备db相关配置可注释代码如下，方可正常启动);`FAST_API_ENV`默认为`development`，按需切换环境配置，查阅`/app/core/config.py`
-
-    ```python
-    # /app/core/lifespan.py
-    ...
-    async def startup_event() -> None:
-        _log_startup_info()
-        logger.info(f">>> Config初始化: {project_config.ENV}")
-    
-        # try:
-        #     await _init_db()
-        #     await _init_redis()
-        #     # await _init_scheduler()
-        # except Exception:
-        #     logger.exception("应用启动失败，开始回收资源")
-        #     await _shutdown_scheduler()
-        #     await _shutdown_redis()
-        #     await _shutdown_db()
-        #     raise
-    
-    
-    async def shutdown_event() -> None:
-        logger.info(">>> shutdown")
-        # await _shutdown_scheduler()
-        # await _shutdown_redis()
-        # await _shutdown_db()
-    ...
-    ```
-- 启动
-    ```bash
-    uv run local_run.py
-    
-    # http://localhost:7769/docs#/
-    ```
-
-## 参数
-
-- `-n, --name`：项目包名，默认 `exile_updater`
-- `-a, --author`：生成文件中的作者名，默认 `yangyuexiong`
-- `-t, --target`：输出目录，默认当前目录
-- `--force`：覆盖脚本生成的已有文件
-- `--dry-run`：仅打印将执行的初始化动作
-- `-h, --help`：查看帮助
-
-## 常用示例
+单文件 Bash CLI，用于生成 Python 3.12+ 的 FastAPI 服务。
 
 ```bash
-./init_fastapi_project.sh
-./init_fastapi_project.sh --dry-run
-./init_fastapi_project.sh --author yangyuexiong
-./init_fastapi_project.sh --name demo_service --target /tmp/demo_service
-./init_fastapi_project.sh --name demo_service --author alice --target /tmp/demo_service
-./init_fastapi_project.sh --force
+./init_fastapi_project.sh --name demo-service --target /tmp/demo-service
+cd /tmp/demo-service
+uv sync
+uv run alembic upgrade head
+uv run local_run.py
 ```
 
-## 当前会生成的内容
+默认开发端口 7777，健康检查位于 `/api/v1/health`，接口文档位于 `/docs`。开发与测试使用 SQLite，Redis 和调度器按需开启。生成项目的 README 提供配置、迁移和测试命令。
 
-- `app/api/v1/endpoints`、`app/core`、`app/db`、`app/models`、`app/tasks` 等基础目录
-- `app/main.py`、`lifespan`、中间件、异常处理、权限、分页、响应等基础模块
-- `SQLAlchemy` 模型基类、`Admin`、`ApsTask` 等示例模型
-- `Celery`、`APScheduler`、`Redis`、数据库会话等基础集成样板
-- `.env.example`、`.env.development`、`.env.test`、`.env.staging`、`.env.production`
-- `pyproject.toml`、`scripts/dev.sh`、`local_run.py`、`tests/test_health.py`
+| 参数 | 用途 |
+| --- | --- |
+| `-n, --name` | 项目名，默认 `exile_updater`。连字符在数据库文件名和队列名中转换为下划线。 |
+| `-a, --author` | Python 文件头作者，默认 `yangyuexiong`。 |
+| `-t, --target` | 输出目录，默认当前目录。 |
+| `--table-prefix` | 生成时固定的数据库表名前缀，默认空。例如 `demo_`。 |
+| `--dry-run` | 查看待生成文件。 |
+| `--force` | 重写模板清单内的文件。默认跳过已有文件。 |
+| `--skip-assets` | 跳过 Swagger 静态资源下载，文档页使用 CDN 回退。 |
+| `-h, --help` | 显示命令帮助。 |
 
-## 建议
+## 维护骨架
 
-- 如果只是检查会生成什么，先使用 `--dry-run`
-- 如果在已有目录中重新生成，只有在确认要覆盖文件时再使用 `--force`
+在 `templates/fastapi/` 修改模板，在 `tools/initializer.sh.in` 修改 CLI 参数和写入逻辑。运行以下命令同步独立脚本和仓库内可运行的默认样例，并检查两者是否过期。
+
+```bash
+python3 tools/build_scaffold.py
+python3 tools/build_scaffold.py --check
+uv sync
+uv run pytest
+uv run ruff check .
+```
+
+## 已使用旧骨架的项目
+
+本版的 `/` 和 `/api/v1/health` 都将原有的 `status` 字段移入 `data`。令牌鉴权需要显式启用 Redis，调用方可按 HTTP 401 或 404 判断鉴权和用户查找失败。SQLite、MySQL、PostgreSQL 均通过 Alembic 管理表结构。
+
+已有数据库应先核对表名、字段、约束和注释，再编写适用于现有数据的迁移。初始迁移面向空库；`--force` 会覆盖同名源码、环境配置和初始迁移。升级已有项目时可先生成到新目录，按差异合并。

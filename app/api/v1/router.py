@@ -1,6 +1,8 @@
-from fastapi import APIRouter
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-01 22:57:07
+# @Author  : yangyuexiong
+# @File    : router.py
 
-from app.api.v1.endpoints.health import router as health_router
+from app.api.v1 import api_router
 
-api_router = APIRouter(prefix="/v1")
-api_router.include_router(health_router)
+__all__ = ['api_router']

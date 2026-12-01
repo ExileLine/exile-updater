@@ -7,7 +7,4 @@
 from app.models.admin import Admin
 from app.models.aps_task import ApsTask
 
-__all__ = [
-    "Admin",
-    "ApsTask",
-]
+__all__ = ["Admin", "ApsTask"]

@@ -1,8 +1,8 @@
-from fastapi import APIRouter
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-01 22:57:07
+# @Author  : yangyuexiong
+# @File    : health.py
 
-router = APIRouter(tags=["health"])
+from app.api.v1.health import health_check, router
 
-
-@router.get("/health", summary="Health check")
-def health_check() -> dict[str, str]:
-    return {"status": "ok"}
+__all__ = ['health_check', 'router']

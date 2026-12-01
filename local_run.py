@@ -6,5 +6,9 @@
 import uvicorn
 
 
+from app.core.config import get_config
+
+
 if __name__ == "__main__":
-    uvicorn.run("app.main:app", host="0.0.0.0", port=7769, reload=True)
+    settings = get_config()
+    uvicorn.run("app.main:app", host=settings.RUN_HOST, port=settings.RUN_PORT, reload=settings.IS_DEV, access_log=False)

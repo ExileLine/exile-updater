@@ -1,0 +1,33 @@
+# @@PROJECT_NAME@@
+
+Python 3.12+ 的 FastAPI 服务。开发环境使用 SQLite，首次启动前执行初始迁移。
+
+```bash
+uv sync
+uv run alembic upgrade head
+uv run alembic check
+uv run pytest
+uv run local_run.py
+```
+
+默认开发端口为 7777。访问 `/docs` 查看交互文档，访问 `/api/v1/health` 检查存活状态。根入口和健康检查均返回 `{"code":200,"message":"操作成功","data":{"status":"ok"}}`。
+
+## 环境配置
+
+`FAST_API_ENV` 支持 development、test、staging 和 production。配置文件按 `ENV_FILE`、`.env`、`.env.<环境>`、仅开发时的 `.env.development.local` 顺序读取，后者覆盖前者，进程环境变量优先。运行地址和端口通过 `RUN_HOST` 和 `RUN_PORT` 配置。
+
+设置 `DB_BACKEND=mysql` 或 `postgresql` 后填写对应前缀的连接参数，在目标数据库上执行迁移。生产及预发布环境须设置至少 32 字符的独立 `SECRET_KEY`。开发和测试使用独立的本地 SQLite 文件，自动化测试使用临时库。
+
+Redis 和 APScheduler 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。单进程需要执行数据库中的定时任务时可开启 `SCHEDULER_ENABLED=true`，多进程部署应只让一个进程调度。
+
+## 模型和迁移
+
+在 `app/models/__init__.py` 导入新模型后执行以下命令，检查生成的迁移、注释和约束，再升级数据库。
+
+```bash
+uv run alembic revision --autogenerate -m "添加业务表"
+uv run alembic upgrade head
+uv run alembic check
+```
+
+编码规则见 [服务端编码规范](backend-coding-standards.md)。运行 `uv run ruff check .` 检查代码。

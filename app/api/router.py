@@ -1,6 +1,8 @@
-from fastapi import APIRouter
+# -*- coding: utf-8 -*-
+# @Time    : 2026-12-01 22:57:07
+# @Author  : yangyuexiong
+# @File    : router.py
 
-from app.api.v1.router import api_router as api_v1_router
+from app.api import api as api_router
 
-api_router = APIRouter(prefix="/api")
-api_router.include_router(api_v1_router)
+__all__ = ['api_router']
