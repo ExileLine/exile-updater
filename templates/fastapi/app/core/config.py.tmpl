@@ -129,6 +129,8 @@ class BaseConfig(BaseSettings):
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
     SCHEDULER_ENABLED: bool = False
+    SCHEDULER_LOCK_TTL: int = 60
+    SCHEDULER_LOCK_FILE: Optional[str] = None
 
     @property
     def ENV_NAME(self) -> str:

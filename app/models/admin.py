@@ -7,7 +7,7 @@ from sqlalchemy import BigInteger, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import LoginType
-from app.core.password import hash_password, verify_password
+from app.core.password import async_hash_password, async_verify_password
 from app.models.base import CustomBaseModel
 
 
@@ -38,9 +38,9 @@ class Admin(CustomBaseModel):
     remark: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="备注")
 
     async def set_password(self, raw_password: str):
-        """设置当前用户的密码哈希。"""
-        self.password = hash_password(raw_password)
+        """异步计算并设置当前用户的密码哈希。"""
+        self.password = await async_hash_password(raw_password)
 
     async def verify_password(self, raw_password: str):
-        """校验当前用户的原始密码。"""
-        return verify_password(raw_password, self.password)
+        """异步校验当前用户的原始密码。"""
+        return await async_verify_password(raw_password, self.password)

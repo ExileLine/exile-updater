@@ -482,7 +482,7 @@ uv run local_run.py
 
 设置 `DB_BACKEND=mysql` 或 `postgresql` 后填写对应前缀的连接参数，在目标数据库上执行迁移。生产及预发布环境须设置至少 32 字符的独立 `SECRET_KEY`。开发和测试使用独立的本地 SQLite 文件，自动化测试使用临时库。
 
-Redis 和 APScheduler 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。单进程需要执行数据库中的定时任务时可开启 `SCHEDULER_ENABLED=true`，多进程部署应只让一个进程调度。
+Redis 和 APScheduler 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。开启 `SCHEDULER_ENABLED=true` 时会自动抢占调度锁（启用 Redis 时使用带续期的分布式锁，未启用时使用本机文件锁），确保多 Worker 部署下仅有一个进程执行定时任务。
 
 ## 模型和迁移
 
@@ -741,6 +741,8 @@ class BaseConfig(BaseSettings):
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
     SCHEDULER_ENABLED: bool = False
+    SCHEDULER_LOCK_TTL: int = 60
+    SCHEDULER_LOCK_FILE: Optional[str] = None
 
     @property
     def ENV_NAME(self) -> str:
@@ -1011,9 +1013,8 @@ import datetime
 import os
 import platform
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
-from apscheduler.schedulers.base import SchedulerNotRunningError
 from fastapi import FastAPI
 from loguru import logger
 
@@ -1021,7 +1022,7 @@ from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
-from app.tasks.scheduler import scheduler, scheduler_init
+from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
 
@@ -1057,21 +1058,20 @@ async def _init_redis() -> None:
 
 async def _init_scheduler() -> None:
     """加载并启动定时任务调度器。"""
-    await scheduler_init()
-    logger.info(">>> 定时任务初始化")
+    started = await scheduler_init(project_config)
+    if started:
+        logger.info(">>> 定时任务初始化完成（已获取调度锁）")
+    else:
+        logger.info(">>> 定时任务跳过启动（由其他进程持有调度锁）")
 
 
 async def _shutdown_scheduler() -> None:
-    """关闭已启动的调度器并记录关闭异常。"""
-    if getattr(scheduler, "running", False):
-        try:
-            with suppress(SchedulerNotRunningError):
-                scheduler.shutdown(wait=False)
-            logger.info(">>> 定时任务已关闭")
-        except Exception:
-            logger.exception(">>> 定时任务关闭失败")
-    else:
-        logger.info(">>> 定时任务未启动，跳过关闭")
+    """关闭已启动的调度器并释放调度锁。"""
+    try:
+        await scheduler_shutdown()
+        logger.info(">>> 定时任务已关闭")
+    except Exception:
+        logger.exception(">>> 定时任务关闭失败")
 
 
 async def _shutdown_redis() -> None:
@@ -1352,241 +1352,13 @@ class RequestLoggingMiddleware:
 MyMiddleware = RequestLoggingMiddleware
 SCAFFOLD_EOF
 
-write_file "$TARGET_DIR/app/core/pagination.py" <<'SCAFFOLD_EOF'
-# -*- coding: utf-8 -*-
-# @Time    : @@CURRENT_TIME@@
-# @Author  : @@AUTHOR@@
-# @File    : pagination.py
-
-from typing import Dict, List
-
-from pydantic import BaseModel
-from sqlalchemy import and_, asc, desc, func, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.schemas.pagination import page_size, query_result
-from app.utils.time_tools import TimeTools
-
-
-class JsonFieldHandle:
-    def __init__(self):
-        """保存分页请求、模型、会话及筛选排序配置。"""
-        pass
-
-
-class CommonPaginateQuery:
-    def __init__(
-        self,
-        request_data: BaseModel,
-        orm_model,
-        db_session: AsyncSession,
-        model_pydantic: BaseModel = None,
-        like_list: list = None,
-        where_list: list = None,
-        order_by_list: list = None,
-        filter_range: dict = None,
-        json_field_keys_to_obj: List[Dict] = None,
-        json_field_obj_to_keys: List[Dict] = None,
-        output_model: BaseModel = None,
-        exclude_field: set = None,
-        skip_list: List = None,
-    ):
-        """保存分页请求、模型、会话及筛选排序配置。"""
-        self.request_data = request_data
-        self.orm_model = orm_model
-        self.db_session = db_session
-        self.model_pydantic = model_pydantic
-        self.like_list = like_list
-        self.where_list = where_list
-        self.order_by_list = order_by_list
-        self.json_field_keys_to_obj = json_field_keys_to_obj
-        self.json_field_obj_to_keys = json_field_obj_to_keys
-        self.filter_range = filter_range
-        self.output_model = output_model
-        self.exclude_field = exclude_field or set()
-
-        self.like_conditions = []
-        self.where_conditions = []
-        self.range_conditions = []
-        self.records = []
-        self.normal_data = []
-
-        if skip_list:
-            self.skip_list = skip_list + ["is_deleted"]
-        else:
-            self.skip_list = ["is_deleted"]
-
-    @staticmethod
-    def _parse_filter_key(key: str) -> tuple[str, str]:
-        """将筛选键拆分为字段名和操作符，缺省使用等值比较。"""
-        if "__" in key:
-            field, op = key.split("__", 1)
-            return field, op
-        return key, "eq"
-
-    def _build_expr(self, key: str, value):
-        """将筛选字段和值转换为 SQL 表达式，不支持的字段或操作返回空值。"""
-        field, op = self._parse_filter_key(key)
-        column = getattr(self.orm_model, field, None)
-        if column is None:
-            return None
-
-        if op == "eq":
-            return column == value
-        if op == "icontains":
-            return column.ilike(f"%{value}%")
-        if op == "gte":
-            return column >= value
-        if op == "lte":
-            return column <= value
-        if op == "gt":
-            return column > value
-        if op == "lt":
-            return column < value
-        if op == "in":
-            if not isinstance(value, (list, tuple, set)):
-                value = [value]
-            return column.in_(value)
-        if op == "isnull":
-            return column.is_(None) if bool(value) else column.is_not(None)
-        return None
-
-    async def build_filter_conditions(self):
-        """从请求字段收集模糊查询和等值查询条件。"""
-        for k, v in self.request_data.model_dump().items():
-            if v is None or (bool(v) is False and k not in self.skip_list):
-                continue
-            if k in self.like_list:
-                self.like_conditions.append(getattr(self.orm_model, k).ilike(f"%{v}%"))
-            if k in self.where_list:
-                self.where_conditions.append(getattr(self.orm_model, k) == v)
-
-    async def build_like(self):
-        """将缺省的模糊查询字段初始化为空列表。"""
-        if not self.like_list:
-            self.like_list = []
-
-    async def build_where(self):
-        """将缺省的等值查询字段初始化为空列表。"""
-        if not self.where_list:
-            self.where_list = []
-
-    async def build_range(self):
-        """将范围筛选配置转换为有效的 SQL 查询条件。"""
-        if not self.filter_range:
-            return
-        for k, v in self.filter_range.items():
-            if v == "":
-                continue
-            expr = self._build_expr(k, v)
-            if expr is not None:
-                self.range_conditions.append(expr)
-
-    async def build_order_by(self):
-        """将缺省的排序字段初始化为空列表。"""
-        if not self.order_by_list:
-            self.order_by_list = []
-
-    def _build_order_clauses(self):
-        """解析排序字段和降序前缀，返回有效的排序表达式。"""
-        clauses = []
-        for field in self.order_by_list:
-            if field.startswith("-"):
-                key = field[1:]
-                column = getattr(self.orm_model, key, None)
-                if column is not None:
-                    clauses.append(desc(column))
-            else:
-                column = getattr(self.orm_model, field, None)
-                if column is not None:
-                    clauses.append(asc(column))
-        return clauses
-
-    async def _handle_json_field_keys_to_obj(self, model_data: dict):
-        """按配置将记录中的 JSON 关联键转换为关联对象。"""
-        if not self.json_field_keys_to_obj:
-            return
-        for d in self.json_field_keys_to_obj:
-            d_field = d.get("field")
-            d_model = d.get("model")
-            d_query_key = d.get("query_key")
-            d_exclude_field = d.get("exclude_field") or set()
-            value = model_data.get(d_field)
-            if not (d_field and d_model and d_query_key and isinstance(value, list) and value):
-                continue
-
-            query_col = getattr(d_model, d_query_key, None)
-            if query_col is None:
-                continue
-            stmt = select(d_model).where(query_col.in_(value))
-            result = await self.db_session.execute(stmt)
-            d_model_list = result.scalars().all()
-            if not d_model_list:
-                continue
-            model_data[d_field] = [m.to_dict(exclude=d_exclude_field) for m in d_model_list]
-
-    async def build_query(self):
-        """执行筛选、排序和分页查询，并返回记录与总数。"""
-        await self.build_like()
-        await self.build_where()
-        await self.build_filter_conditions()
-        await self.build_range()
-        await self.build_order_by()
-
-        page = self.request_data.page
-        now_page = page
-        size = self.request_data.size
-        offset, limit = page_size(page, size)
-
-        where_clauses = []
-        if self.where_conditions:
-            where_clauses.extend(self.where_conditions)
-        if self.like_conditions:
-            where_clauses.append(or_(*self.like_conditions))
-        if self.range_conditions:
-            where_clauses.extend(self.range_conditions)
-
-        count_stmt = select(func.count()).select_from(self.orm_model)
-        if where_clauses:
-            count_stmt = count_stmt.where(and_(*where_clauses))
-        total_count = (await self.db_session.execute(count_stmt)).scalar_one()
-
-        stmt = select(self.orm_model)
-        if where_clauses:
-            stmt = stmt.where(and_(*where_clauses))
-        order_clauses = self._build_order_clauses()
-        if order_clauses:
-            stmt = stmt.order_by(*order_clauses)
-        stmt = stmt.offset(offset).limit(limit)
-
-        model_list = (await self.db_session.execute(stmt)).scalars().all()
-
-        records = []
-        for model in model_list:
-            model_data = model.to_dict(exclude=self.exclude_field)
-            if model_data.get("create_time"):
-                model_data["create_time"] = TimeTools.convert_to_standard_format(model_data["create_time"])
-            if model_data.get("update_time"):
-                model_data["update_time"] = TimeTools.convert_to_standard_format(model_data["update_time"])
-            if model_data.get("go_live_time"):
-                model_data["go_live_time"] = TimeTools.convert_to_standard_format(model_data["go_live_time"])
-
-            await self._handle_json_field_keys_to_obj(model_data)
-            records.append(model_data)
-
-        if self.output_model:
-            records = [self.output_model.model_validate(model).model_dump() for model in records]
-
-        self.records = records
-        self.normal_data = query_result(records=self.records, now_page=now_page, total=total_count)
-        return self.normal_data
-SCAFFOLD_EOF
-
 write_file "$TARGET_DIR/app/core/password.py" <<'SCAFFOLD_EOF'
 # -*- coding: utf-8 -*-
 # @Time    : @@CURRENT_TIME@@
 # @Author  : @@AUTHOR@@
 # @File    : password.py
+
+import asyncio
 
 import bcrypt
 
@@ -1601,6 +1373,16 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, hashed: str) -> bool:
     """验证明文密码是否与已存储的 bcrypt 哈希匹配。"""
     return bcrypt.checkpw(password.encode(), hashed.encode())
+
+
+async def async_hash_password(password: str) -> str:
+    """在工作线程中计算 bcrypt 密码哈希，避免阻塞事件循环。"""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def async_verify_password(password: str, hashed: str) -> bool:
+    """在工作线程中校验明文密码与 bcrypt 哈希，避免阻塞事件循环。"""
+    return await asyncio.to_thread(verify_password, password, hashed)
 
 
 if __name__ == "__main__":
@@ -1721,28 +1503,40 @@ class Token:
         user_info = json.loads(query_user_info)
         return user_info
 
+    @staticmethod
+    def _token_index_key(key: str) -> str:
+        """构建按用户键维护活跃令牌集合的 Redis 索引键。"""
+        return f"{key}__tokens"
+
+    async def revoke_tokens(self, key: str) -> int:
+        """通过用户令牌集合索引撤销该用户的全部旧令牌，避免使用 KEYS 扫描。"""
+        pool = await get_redis_pool()
+        index_key = self._token_index_key(key)
+        old_tokens = [token for token in await pool.smembers(index_key) if token]
+        if not old_tokens:
+            return 0
+        logger.debug(f"revoke tokens: index={index_key} count={len(old_tokens)}")
+        await pool.delete(*old_tokens, index_key)
+        return len(old_tokens)
+
+    async def _store_token(self, key: str, user_info_json_str: str) -> str:
+        """生成新令牌并写入用户信息与用户令牌集合索引。"""
+        await self.gen_token()
+        pool = await get_redis_pool()
+        index_key = self._token_index_key(key)
+        await set_key_value(self.token, user_info_json_str, self.timeout)
+        await pool.sadd(index_key, self.token)
+        await pool.expire(index_key, self.timeout)
+        return self.token
+
     async def single_login(self, key: str, user_info_json_str: str):
         """撤销同一用户的旧令牌后登记本次登录。"""
-        pool = await get_redis_pool()
-        old_key_list = await pool.keys(pattern=f"{key}*")
-        old_token_list = [await get_value(old_key) for old_key in old_key_list]
-        if old_key_list or old_token_list:
-            logger.debug(f"single_login revoke tokens: keys={len(old_key_list)} tokens={len(old_token_list)}")
-        if old_key_list:
-            await pool.delete(*old_key_list)
-        valid_old_tokens = [token for token in old_token_list if token]
-        if valid_old_tokens:
-            await pool.delete(*valid_old_tokens)
-
-        await self.gen_token()
-        await set_key_value(f"{key}{self.token}", self.token, self.timeout)
-        await set_key_value(self.token, user_info_json_str, self.timeout)
+        await self.revoke_tokens(key)
+        await self._store_token(key, user_info_json_str)
 
     async def many_login(self, key: str, user_info_json_str: str):
         """登记允许多端并存的登录令牌。"""
-        await self.gen_token()
-        await set_key_value(f"{key}{self.token}", self.token, self.timeout)
-        await set_key_value(self.token, user_info_json_str, self.timeout)
+        await self._store_token(key, user_info_json_str)
 
 
 async def get_token_header(token: str = Header()):
@@ -2036,7 +1830,7 @@ from sqlalchemy import BigInteger, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.enums import LoginType
-from app.core.password import hash_password, verify_password
+from app.core.password import async_hash_password, async_verify_password
 from app.models.base import CustomBaseModel
 
 
@@ -2067,12 +1861,12 @@ class Admin(CustomBaseModel):
     remark: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="备注")
 
     async def set_password(self, raw_password: str):
-        """设置当前用户的密码哈希。"""
-        self.password = hash_password(raw_password)
+        """异步计算并设置当前用户的密码哈希。"""
+        self.password = await async_hash_password(raw_password)
 
     async def verify_password(self, raw_password: str):
-        """校验当前用户的原始密码。"""
-        return verify_password(raw_password, self.password)
+        """异步校验当前用户的原始密码。"""
+        return await async_verify_password(raw_password, self.password)
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/app/models/aps_task.py" <<'SCAFFOLD_EOF'
@@ -2448,23 +2242,167 @@ write_file "$TARGET_DIR/app/tasks/scheduler.py" <<'SCAFFOLD_EOF'
 # @Author  : @@AUTHOR@@
 # @File    : scheduler.py
 
+import asyncio
+from contextlib import suppress
 from datetime import datetime
+import os
+from pathlib import Path
+import secrets
+import socket
+import tempfile
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 import pytz
 
 from apscheduler.jobstores.base import ConflictingIdError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.schedulers.base import SchedulerNotRunningError
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
+from loguru import logger
 from sqlalchemy import select
 
+from app.core.config import get_config
 from app.core.enums import TriggerType
+from app.db.redis_client import get_redis_pool
 from app.db.session import AsyncSessionLocal
 from app.models.aps_task import ApsTask
 from app.tasks import tasks as TaskDict
 
 scheduler = AsyncIOScheduler()
+
+_REDIS_LOCK_RENEW_SCRIPT = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+_REDIS_LOCK_RELEASE_SCRIPT = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+"""
+
+
+def _stop_scheduler() -> bool:
+    """在调度器处于运行状态时停止调度，并返回是否执行了停止操作。"""
+    if getattr(scheduler, "running", False):
+        with suppress(SchedulerNotRunningError):
+            scheduler.shutdown(wait=False)
+        return True
+    return False
+
+
+class SchedulerLock:
+    def __init__(self) -> None:
+        """初始化多 Worker 定时任务调度锁状态。"""
+        self._mode: str | None = None
+        self._lock_key: str | None = None
+        self._lock_token: str | None = None
+        self._lock_ttl: int = 60
+        self._renew_task: asyncio.Task | None = None
+        self._lock_file = None
+
+    async def acquire(self, *, use_redis: bool, app_name: str, lock_ttl: int = 60, lock_file: str | None = None) -> bool:
+        """按运行模式抢占分布式 Redis 锁或本机文件锁，防止多 Worker 重复调度。"""
+        if self._mode is not None:
+            return True
+
+        if use_redis:
+            ttl = max(int(lock_ttl), 15)
+            lock_key = f"{app_name}:scheduler:leader"
+            lock_token = f"{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(8)}"
+            pool = await get_redis_pool()
+            acquired = await pool.set(lock_key, lock_token, nx=True, ex=ttl)
+            if not acquired:
+                return False
+            self._mode = "redis"
+            self._lock_key = lock_key
+            self._lock_token = lock_token
+            self._lock_ttl = ttl
+            self._renew_task = asyncio.create_task(self._renew_loop())
+            return True
+
+        path = Path(lock_file) if lock_file else Path(tempfile.gettempdir()) / f"{app_name}_scheduler.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fp = path.open("a+", encoding="utf-8")
+        if fcntl is not None:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fp.close()
+                return False
+        fp.seek(0)
+        fp.truncate()
+        fp.write(f"{os.getpid()}\n")
+        fp.flush()
+        self._mode = "file"
+        self._lock_file = fp
+        return True
+
+    async def _renew_loop(self) -> None:
+        """定期续期 Redis 调度锁，锁失效时立即停止本地调度器以避免脑裂。"""
+        interval = max(self._lock_ttl / 3, 5)
+        while self._mode == "redis":
+            await asyncio.sleep(interval)
+            try:
+                pool = await get_redis_pool()
+                renewed = await pool.eval(_REDIS_LOCK_RENEW_SCRIPT, 1, self._lock_key, self._lock_token, self._lock_ttl)
+                if not renewed:
+                    logger.warning("定时任务调度锁已失效，自动停止当前进程调度器")
+                    self._mode = None
+                    self._lock_key = None
+                    self._lock_token = None
+                    _stop_scheduler()
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("续期定时任务调度锁失败")
+
+    async def release(self) -> None:
+        """取消续期任务并释放已持有的 Redis 锁或本机文件锁。"""
+        renew_task = self._renew_task
+        self._renew_task = None
+        if renew_task is not None:
+            renew_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await renew_task
+
+        if self._mode == "redis" and self._lock_key and self._lock_token:
+            lock_key = self._lock_key
+            lock_token = self._lock_token
+            self._mode = None
+            self._lock_key = None
+            self._lock_token = None
+            try:
+                pool = await get_redis_pool()
+                await pool.eval(_REDIS_LOCK_RELEASE_SCRIPT, 1, lock_key, lock_token)
+            except Exception:
+                logger.exception("释放 Redis 定时任务调度锁失败")
+        elif self._mode == "file" and self._lock_file is not None:
+            fp = self._lock_file
+            self._mode = None
+            self._lock_file = None
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            finally:
+                fp.close()
+        else:
+            self._mode = None
+            self._lock_key = None
+            self._lock_token = None
+
+
+scheduler_lock = SchedulerLock()
 
 
 class TriggerHandler:
@@ -2608,35 +2546,62 @@ class TaskHandler(TriggerHandler):
         return task_states
 
 
-async def scheduler_init():
-    """加载数据库任务及示例周期任务，然后启动调度器。"""
-    async with AsyncSessionLocal() as db:
-        stmt = select(ApsTask).where(ApsTask.is_deleted == 0)
-        tasks = (await db.execute(stmt)).scalars().all()
+async def scheduler_init(config=None) -> bool:
+    """抢占多 Worker 调度锁后加载数据库任务并启动调度器。"""
+    if getattr(scheduler, "running", False):
+        return True
 
-    for task in tasks:
-        task_id = task.task_id
-        trigger_type = task.trigger_type
-        trigger_param: dict = task.trigger_param
-        task_function_name = task.task_function_name
-        task_function_args = task.task_function_args
-        task_function_kwargs = task.task_function_kwargs
+    settings = config or get_config()
+    acquired = await scheduler_lock.acquire(
+        use_redis=settings.REDIS_ENABLED,
+        app_name=settings.APP_NAME,
+        lock_ttl=settings.SCHEDULER_LOCK_TTL,
+        lock_file=settings.SCHEDULER_LOCK_FILE,
+    )
+    if not acquired:
+        logger.info("未获取到定时任务调度锁，当前进程跳过启动调度器")
+        return False
 
-        if trigger_param:
-            task_handler = TaskHandler(
-                task_id=task_id,
-                trigger_type=trigger_type,
-                task_function_name=task_function_name,
-                task_function_args=task_function_args,
-                task_function_kwargs=task_function_kwargs,
-            )
+    try:
+        async with AsyncSessionLocal() as db:
+            stmt = select(ApsTask).where(ApsTask.is_deleted == 0)
+            tasks = (await db.execute(stmt)).scalars().all()
 
-            for k, v in trigger_param.items():
-                setattr(task_handler, k, v)
+        for task in tasks:
+            task_id = task.task_id
+            trigger_type = task.trigger_type
+            trigger_param: dict = task.trigger_param
+            task_function_name = task.task_function_name
+            task_function_args = task.task_function_args
+            task_function_kwargs = task.task_function_kwargs
 
-            task_handler.add_task()
+            if trigger_param:
+                task_handler = TaskHandler(
+                    task_id=task_id,
+                    trigger_type=trigger_type,
+                    task_function_name=task_function_name,
+                    task_function_args=task_function_args,
+                    task_function_kwargs=task_function_kwargs,
+                )
 
-    scheduler.start()
+                for k, v in trigger_param.items():
+                    setattr(task_handler, k, v)
+
+                task_handler.add_task()
+
+        scheduler.start()
+        return True
+    except Exception:
+        await scheduler_shutdown()
+        raise
+
+
+async def scheduler_shutdown() -> None:
+    """停止已运行的调度器并释放调度锁。"""
+    stopped = _stop_scheduler()
+    if stopped:
+        await asyncio.sleep(0)
+    await scheduler_lock.release()
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/app/tasks/tasks.py" <<'SCAFFOLD_EOF'
@@ -3214,15 +3179,20 @@ write_file "$TARGET_DIR/tests/test_runtime.py" <<'SCAFFOLD_EOF'
 # @File    : test_runtime.py
 
 import asyncio
+import json
+import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.core import config, lifespan
-from app.db import session
+from app.core import config, lifespan, password, security
+from app.db import redis_client, session
 from app.main import create_app
+from app.models.admin import Admin
+from app.tasks import scheduler as scheduler_module
 
 
 def test_missing_schema(tmp_path, monkeypatch):
@@ -3266,6 +3236,182 @@ def test_local_config_precedence(tmp_path, monkeypatch):
     assert config.BaseConfig(_env_file=files).SECRET_KEY == "local"
     monkeypatch.setenv("SECRET_KEY", "process")
     assert config.BaseConfig(_env_file=files).SECRET_KEY == "process"
+
+
+class _FakeRedis:
+    def __init__(self):
+        """初始化内存键值与集合存储，用于模拟异步 Redis 客户端。"""
+        self.values: dict[str, str] = {}
+        self.sets: dict[str, set[str]] = {}
+
+    async def keys(self, pattern="*"):
+        """禁止在业务路径调用阻塞的 KEYS 命令。"""
+        raise AssertionError(f"不允许调用 Redis KEYS: {pattern}")
+
+    async def set(self, key, value, ex=None, nx=False):
+        """模拟写入键值，支持 nx 互斥条件。"""
+        del ex
+        if nx and key in self.values:
+            return False
+        self.values[key] = value
+        return True
+
+    async def get(self, key):
+        """模拟读取指定键的值。"""
+        return self.values.get(key)
+
+    async def sadd(self, key, *members):
+        """模拟向集合索引写入成员。"""
+        bucket = self.sets.setdefault(key, set())
+        bucket.update(members)
+        return len(members)
+
+    async def smembers(self, key):
+        """模拟读取集合索引中的所有成员。"""
+        return set(self.sets.get(key, set()))
+
+    async def expire(self, key, seconds):
+        """模拟刷新键过期时间。"""
+        del key, seconds
+        return True
+
+    async def delete(self, *keys):
+        """模拟删除一个或多个键值或集合键。"""
+        removed = 0
+        for key in keys:
+            if key in self.values:
+                del self.values[key]
+                removed += 1
+            if key in self.sets:
+                del self.sets[key]
+                removed += 1
+        return removed
+
+    async def eval(self, script, numkeys, *args):
+        """模拟锁续期与锁释放 Lua 脚本的原子语义。"""
+        del numkeys
+        lock_key, lock_token = args[0], args[1]
+        if self.values.get(lock_key) != lock_token:
+            return 0
+        if "DEL" in script:
+            del self.values[lock_key]
+        return 1
+
+
+def test_single_login_revokes_without_keys(monkeypatch):
+    """验证单端登录通过 Set 索引撤销全部旧令牌，且不触发 Redis KEYS 扫描。"""
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(redis_client, "redis_pool", fake_redis)
+    user_payload = json.dumps(
+        {
+            "id": 1,
+            "username": "admin",
+        },
+    )
+
+    async def run():
+        """依次执行多端登录与单端登录并校验旧令牌撤销结果。"""
+        token_a = security.Token()
+        await token_a.many_login("admin:1:", user_payload)
+        token_b = security.Token()
+        await token_b.many_login("admin:1:", user_payload)
+        assert await security.Token.get_user_info(token_a.token)
+        assert await security.Token.get_user_info(token_b.token)
+
+        token_c = security.Token()
+        await token_c.single_login("admin:1:", user_payload)
+        assert await security.Token.get_user_info(token_a.token) is False
+        assert await security.Token.get_user_info(token_b.token) is False
+        assert await security.Token.get_user_info(token_c.token) == {
+            "id": 1,
+            "username": "admin",
+        }
+
+    asyncio.run(run())
+
+
+def test_admin_password_runs_in_worker_thread(monkeypatch):
+    """验证管理员异步密码哈希与校验在工作线程中执行且结果准确。"""
+    worker_threads: list[int] = []
+    real_hash = password.hash_password
+    real_verify = password.verify_password
+
+    def tracked_hash(raw: str) -> str:
+        """记录哈希计算所在线程并返回真实哈希结果。"""
+        worker_threads.append(threading.get_ident())
+        return real_hash(raw)
+
+    def tracked_verify(raw: str, hashed: str) -> bool:
+        """记录密码校验所在线程并返回真实校验结果。"""
+        worker_threads.append(threading.get_ident())
+        return real_verify(raw, hashed)
+
+    monkeypatch.setattr(password, "hash_password", tracked_hash)
+    monkeypatch.setattr(password, "verify_password", tracked_verify)
+
+    async def run():
+        """在事件循环中调用异步密码方法并核对执行线程。"""
+        loop_thread = threading.get_ident()
+        admin = Admin(username="tester", password="")
+        await admin.set_password("StrongPass123!")
+        assert await admin.verify_password("StrongPass123!") is True
+        assert await admin.verify_password("WrongPass!") is False
+        assert len(worker_threads) == 3
+        assert all(tid != loop_thread for tid in worker_threads)
+
+    asyncio.run(run())
+
+
+def test_scheduler_file_lock_excludes_second_worker(tmp_path):
+    """验证未启用 Redis 时本机文件锁阻止第二个 Worker 重复启动调度器。"""
+    lock_file = str(tmp_path / "scheduler.lock")
+
+    async def run():
+        """模拟两个本地 Worker 竞争和释放文件锁。"""
+        first = scheduler_module.SchedulerLock()
+        second = scheduler_module.SchedulerLock()
+        try:
+            assert await first.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is True
+            assert await second.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is False
+            await first.release()
+            assert await second.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is True
+        finally:
+            await first.release()
+            await second.release()
+
+    asyncio.run(run())
+
+
+def test_scheduler_redis_lock_excludes_second_worker(monkeypatch):
+    """验证启用 Redis 时分布式调度锁互斥，且未抢到锁的 Worker 跳过启动调度器。"""
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(redis_client, "redis_pool", fake_redis)
+    monkeypatch.setattr(scheduler_module, "scheduler_lock", scheduler_module.SchedulerLock())
+
+    async def run():
+        """模拟两个分布式 Worker 竞争 Redis 锁及调度器初始化跳过逻辑。"""
+        leader = scheduler_module.SchedulerLock()
+        follower = scheduler_module.SchedulerLock()
+        settings = SimpleNamespace(
+            REDIS_ENABLED=True,
+            APP_NAME="demo",
+            SCHEDULER_LOCK_TTL=30,
+            SCHEDULER_LOCK_FILE=None,
+        )
+        try:
+            assert await leader.acquire(use_redis=True, app_name="demo", lock_ttl=30) is True
+            assert await follower.acquire(use_redis=True, app_name="demo", lock_ttl=30) is False
+            assert await scheduler_module.scheduler_init(settings) is False
+            assert getattr(scheduler_module.scheduler, "running", False) is False
+
+            await leader.release()
+            assert await follower.acquire(use_redis=True, app_name="demo", lock_ttl=30) is True
+        finally:
+            await leader.release()
+            await follower.release()
+            await scheduler_module.scheduler_shutdown()
+
+    asyncio.run(run())
 SCAFFOLD_EOF
 
 if [[ "$SKIP_ASSETS" -eq 0 ]]; then

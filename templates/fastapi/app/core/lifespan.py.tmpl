@@ -7,9 +7,8 @@ import datetime
 import os
 import platform
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 
-from apscheduler.schedulers.base import SchedulerNotRunningError
 from fastapi import FastAPI
 from loguru import logger
 
@@ -17,7 +16,7 @@ from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
-from app.tasks.scheduler import scheduler, scheduler_init
+from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
 
@@ -53,21 +52,20 @@ async def _init_redis() -> None:
 
 async def _init_scheduler() -> None:
     """加载并启动定时任务调度器。"""
-    await scheduler_init()
-    logger.info(">>> 定时任务初始化")
+    started = await scheduler_init(project_config)
+    if started:
+        logger.info(">>> 定时任务初始化完成（已获取调度锁）")
+    else:
+        logger.info(">>> 定时任务跳过启动（由其他进程持有调度锁）")
 
 
 async def _shutdown_scheduler() -> None:
-    """关闭已启动的调度器并记录关闭异常。"""
-    if getattr(scheduler, "running", False):
-        try:
-            with suppress(SchedulerNotRunningError):
-                scheduler.shutdown(wait=False)
-            logger.info(">>> 定时任务已关闭")
-        except Exception:
-            logger.exception(">>> 定时任务关闭失败")
-    else:
-        logger.info(">>> 定时任务未启动，跳过关闭")
+    """关闭已启动的调度器并释放调度锁。"""
+    try:
+        await scheduler_shutdown()
+        logger.info(">>> 定时任务已关闭")
+    except Exception:
+        logger.exception(">>> 定时任务关闭失败")
 
 
 async def _shutdown_redis() -> None:

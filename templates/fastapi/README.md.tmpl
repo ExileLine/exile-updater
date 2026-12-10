@@ -18,7 +18,7 @@ uv run local_run.py
 
 设置 `DB_BACKEND=mysql` 或 `postgresql` 后填写对应前缀的连接参数，在目标数据库上执行迁移。生产及预发布环境须设置至少 32 字符的独立 `SECRET_KEY`。开发和测试使用独立的本地 SQLite 文件，自动化测试使用临时库。
 
-Redis 和 APScheduler 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。单进程需要执行数据库中的定时任务时可开启 `SCHEDULER_ENABLED=true`，多进程部署应只让一个进程调度。
+Redis 和 APScheduler 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。开启 `SCHEDULER_ENABLED=true` 时会自动抢占调度锁（启用 Redis 时使用带续期的分布式锁，未启用时使用本机文件锁），确保多 Worker 部署下仅有一个进程执行定时任务。
 
 ## 模型和迁移
 

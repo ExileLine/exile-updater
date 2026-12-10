@@ -38,28 +38,40 @@ class Token:
         user_info = json.loads(query_user_info)
         return user_info
 
+    @staticmethod
+    def _token_index_key(key: str) -> str:
+        """构建按用户键维护活跃令牌集合的 Redis 索引键。"""
+        return f"{key}__tokens"
+
+    async def revoke_tokens(self, key: str) -> int:
+        """通过用户令牌集合索引撤销该用户的全部旧令牌，避免使用 KEYS 扫描。"""
+        pool = await get_redis_pool()
+        index_key = self._token_index_key(key)
+        old_tokens = [token for token in await pool.smembers(index_key) if token]
+        if not old_tokens:
+            return 0
+        logger.debug(f"revoke tokens: index={index_key} count={len(old_tokens)}")
+        await pool.delete(*old_tokens, index_key)
+        return len(old_tokens)
+
+    async def _store_token(self, key: str, user_info_json_str: str) -> str:
+        """生成新令牌并写入用户信息与用户令牌集合索引。"""
+        await self.gen_token()
+        pool = await get_redis_pool()
+        index_key = self._token_index_key(key)
+        await set_key_value(self.token, user_info_json_str, self.timeout)
+        await pool.sadd(index_key, self.token)
+        await pool.expire(index_key, self.timeout)
+        return self.token
+
     async def single_login(self, key: str, user_info_json_str: str):
         """撤销同一用户的旧令牌后登记本次登录。"""
-        pool = await get_redis_pool()
-        old_key_list = await pool.keys(pattern=f"{key}*")
-        old_token_list = [await get_value(old_key) for old_key in old_key_list]
-        if old_key_list or old_token_list:
-            logger.debug(f"single_login revoke tokens: keys={len(old_key_list)} tokens={len(old_token_list)}")
-        if old_key_list:
-            await pool.delete(*old_key_list)
-        valid_old_tokens = [token for token in old_token_list if token]
-        if valid_old_tokens:
-            await pool.delete(*valid_old_tokens)
-
-        await self.gen_token()
-        await set_key_value(f"{key}{self.token}", self.token, self.timeout)
-        await set_key_value(self.token, user_info_json_str, self.timeout)
+        await self.revoke_tokens(key)
+        await self._store_token(key, user_info_json_str)
 
     async def many_login(self, key: str, user_info_json_str: str):
         """登记允许多端并存的登录令牌。"""
-        await self.gen_token()
-        await set_key_value(f"{key}{self.token}", self.token, self.timeout)
-        await set_key_value(self.token, user_info_json_str, self.timeout)
+        await self._store_token(key, user_info_json_str)
 
 
 async def get_token_header(token: str = Header()):
