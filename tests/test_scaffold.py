@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_built_files():
     """验证已提交的单文件 CLI 与可运行样例均来自当前模板。"""
     subprocess.run([sys.executable, ROOT / "tools/build_scaffold.py", "--check"], check=True)
+    assert (ROOT / "BACKEND_GUIDELINES.md").exists()
+    assert not (ROOT / "backend-coding-standards.md").exists()
 
 
 def test_standalone_generation(tmp_path):
@@ -34,6 +36,11 @@ def test_standalone_generation(tmp_path):
     assert "demo_service.db" in (target / ".env.development").read_text()
     assert "demo_admin" in (target / "migrations/versions/0001.py").read_text()
     assert not (target / "app/static/swagger-ui.css").exists()
+    assert (target / "BACKEND_GUIDELINES.md").exists()
+    assert not (target / "backend-coding-standards.md").exists()
+    readme_text = (target / "README.md").read_text()
+    assert "BACKEND_GUIDELINES.md" in readme_text
+    assert "backend-coding-standards.md" not in readme_text
     stamp = (target / "app/__init__.py").read_text().splitlines()[1].removeprefix("# @Time    : ")
     variables = {
         "PROJECT_NAME": "demo-service",
