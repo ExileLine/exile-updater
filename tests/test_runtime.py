@@ -6,7 +6,6 @@
 import asyncio
 import json
 import threading
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,7 +16,6 @@ from app.core import config, lifespan, password, security
 from app.db import redis_client, session
 from app.main import create_app
 from app.models.admin import Admin
-from app.tasks import scheduler as scheduler_module
 
 
 def test_missing_schema(tmp_path, monkeypatch):
@@ -112,16 +110,6 @@ class _FakeRedis:
                 removed += 1
         return removed
 
-    async def eval(self, script, numkeys, *args):
-        """模拟锁续期与锁释放 Lua 脚本的原子语义。"""
-        del numkeys
-        lock_key, lock_token = args[0], args[1]
-        if self.values.get(lock_key) != lock_token:
-            return 0
-        if "DEL" in script:
-            del self.values[lock_key]
-        return 1
-
 
 def test_single_login_revokes_without_keys(monkeypatch):
     """验证单端登录通过 Set 索引撤销全部旧令牌，且不触发 Redis KEYS 扫描。"""
@@ -183,57 +171,5 @@ def test_admin_password_runs_in_worker_thread(monkeypatch):
         assert await admin.verify_password("WrongPass!") is False
         assert len(worker_threads) == 3
         assert all(tid != loop_thread for tid in worker_threads)
-
-    asyncio.run(run())
-
-
-def test_scheduler_file_lock_excludes_second_worker(tmp_path):
-    """验证未启用 Redis 时本机文件锁阻止第二个 Worker 重复启动调度器。"""
-    lock_file = str(tmp_path / "scheduler.lock")
-
-    async def run():
-        """模拟两个本地 Worker 竞争和释放文件锁。"""
-        first = scheduler_module.SchedulerLock()
-        second = scheduler_module.SchedulerLock()
-        try:
-            assert await first.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is True
-            assert await second.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is False
-            await first.release()
-            assert await second.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is True
-        finally:
-            await first.release()
-            await second.release()
-
-    asyncio.run(run())
-
-
-def test_scheduler_redis_lock_excludes_second_worker(monkeypatch):
-    """验证启用 Redis 时分布式调度锁互斥，且未抢到锁的 Worker 跳过启动调度器。"""
-    fake_redis = _FakeRedis()
-    monkeypatch.setattr(redis_client, "redis_pool", fake_redis)
-    monkeypatch.setattr(scheduler_module, "scheduler_lock", scheduler_module.SchedulerLock())
-
-    async def run():
-        """模拟两个分布式 Worker 竞争 Redis 锁及调度器初始化跳过逻辑。"""
-        leader = scheduler_module.SchedulerLock()
-        follower = scheduler_module.SchedulerLock()
-        settings = SimpleNamespace(
-            REDIS_ENABLED=True,
-            APP_NAME="demo",
-            SCHEDULER_LOCK_TTL=30,
-            SCHEDULER_LOCK_FILE=None,
-        )
-        try:
-            assert await leader.acquire(use_redis=True, app_name="demo", lock_ttl=30) is True
-            assert await follower.acquire(use_redis=True, app_name="demo", lock_ttl=30) is False
-            assert await scheduler_module.scheduler_init(settings) is False
-            assert getattr(scheduler_module.scheduler, "running", False) is False
-
-            await leader.release()
-            assert await follower.acquire(use_redis=True, app_name="demo", lock_ttl=30) is True
-        finally:
-            await leader.release()
-            await follower.release()
-            await scheduler_module.scheduler_shutdown()
 
     asyncio.run(run())

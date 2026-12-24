@@ -10,7 +10,7 @@ uv run alembic upgrade head
 uv run local_run.py
 ```
 
-默认开发端口 7777，健康检查位于 `/api/v1/health`，接口文档位于 `/docs`。开发与测试使用 SQLite，Redis 和调度器按需开启。生成项目的 README 提供配置、迁移和测试命令。
+默认开发端口 7777，健康检查位于 `/api/v1/health`，接口文档位于 `/docs`。开发与测试使用 SQLite，Redis 按需开启。生成项目的 README 提供配置、迁移和测试命令。
 
 | 参数 | 用途 |
 | --- | --- |

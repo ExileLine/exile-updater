@@ -275,8 +275,6 @@ REDIS_PWD=
 REDIS_DB=0
 REDIS_ENABLED=False
 DECODE_RESPONSES=True
-
-SCHEDULER_ENABLED=False
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/.env.example" <<'SCAFFOLD_EOF'
@@ -325,8 +323,6 @@ DECODE_RESPONSES=True
 CELERY_BROKER_URL=
 CELERY_RESULT_BACKEND=
 CELERY_TASK_QUEUE=@@PROJECT_IDENTIFIER@@_task_queue
-
-SCHEDULER_ENABLED=False
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/.env.production" <<'SCAFFOLD_EOF'
@@ -363,8 +359,6 @@ REDIS_PWD=
 REDIS_DB=0
 REDIS_ENABLED=False
 DECODE_RESPONSES=True
-
-SCHEDULER_ENABLED=False
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/.env.staging" <<'SCAFFOLD_EOF'
@@ -401,8 +395,6 @@ REDIS_PWD=
 REDIS_DB=0
 REDIS_ENABLED=False
 DECODE_RESPONSES=True
-
-SCHEDULER_ENABLED=False
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/.env.test" <<'SCAFFOLD_EOF'
@@ -439,8 +431,6 @@ REDIS_PWD=
 REDIS_DB=0
 REDIS_ENABLED=False
 DECODE_RESPONSES=True
-
-SCHEDULER_ENABLED=False
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/.gitignore" <<'SCAFFOLD_EOF'
@@ -497,7 +487,7 @@ app/
 ├── models/         # ORM 模型层：持久化模型定义（可按业务领域分子目录）
 ├── schemas/        # Pydantic 契约层：请求与响应模型（可按业务领域分子目录）
 ├── services/       # 业务逻辑层：事务控制、复杂查询、第三方交互
-├── tasks/          # 定时任务（APScheduler）与异步任务队列（Celery）
+├── tasks/          # 异步任务队列（Celery）与后台任务定义
 └── utils/          # 通用无状态工具函数
 ```
 
@@ -562,7 +552,7 @@ def fetch_items(ids: List[int], tag: Optional[str] = None) -> Dict[str, Any]:
 - **分组顺序**：严格分为三组，组间空一行，组内按字母序排列：
   1. Python 标准库（`import os`, `from pathlib import Path`）
   2. 第三方库（`from fastapi import Depends`, `from sqlalchemy import String`）
-  3. 本项目内模块（`from app.core.enums import TriggerType`）
+  3. 本项目内模块（`from app.core.enums import LoginType`）
 - **绝对导入优先**：项目内一律使用以 `app.` 开头的绝对导入，禁止使用多层级相对导入（如 `from ...models import X`）。
 - **延迟导入**：应用内导入默认写在文件头。确需在函数内或条件分支中导入 `app` 模块以打破循环依赖时，在上一行写 `# 延迟导入：原因`。
 - **私有符号隔离**：禁止从其他模块导入以下划线开头的名称；需要跨模块复用时改为公开名称（在本模块内使用 `as _别名` 重命名不受限）。
@@ -652,8 +642,8 @@ class Admin(CustomBaseModel):
 **有限业务取值必须使用统一枚举。**
 
 - 跨模块复用的类型、状态、角色、可见性、能力、策略等统一在 `app/core/enums.py` 按业务领域定义，字符串值继承 `enum.StrEnum`。当枚举数量增多时，可拆分为 `app/core/enums/<领域>.py` 并在 `app/core/enums/__init__.py` 显式导入与维护 `__all__`。
-- 调用方统一从 `app.core.enums` 导入，例如 `from app.core.enums import TriggerType`。
-- Schema 类型与默认值、服务分支、授权判断、状态转换及 ORM 默认值引用枚举成员，禁止新增 `trigger_type == "cron"`、`visibility == "public"` 等散落的魔法字符串（Magic String）。
+- 调用方统一从 `app.core.enums` 导入，例如 `from app.core.enums import LoginType`。
+- Schema 类型与默认值、服务分支、授权判断、状态转换及 ORM 默认值引用枚举成员，禁止新增 `login_type == "single"`、`visibility == "public"` 等散落的魔法字符串（Magic String）。
 - 新增取值先修改枚举及对应验证/分支，再补兼容性验证。
 - 不同业务领域即使值相同（如任务和审批的 `running`）也分别建模，避免耦合。
 - 数据库继续保存既有字符串，JSON 对外值保持兼容，不为枚举抽取修改历史迁移。
@@ -842,7 +832,7 @@ uv run local_run.py
 
 设置 `DB_BACKEND=mysql` 或 `postgresql` 后填写对应前缀的连接参数，在目标数据库上执行迁移。生产及预发布环境须设置至少 32 字符的独立 `SECRET_KEY`。开发和测试使用独立的本地 SQLite 文件，自动化测试使用临时库。
 
-Redis 和 APScheduler 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。开启 `SCHEDULER_ENABLED=true` 时会自动抢占调度锁（启用 Redis 时使用带续期的分布式锁，未启用时使用本机文件锁），确保多 Worker 部署下仅有一个进程执行定时任务。
+Redis 默认关闭。使用令牌鉴权时设置 `REDIS_ENABLED=true` 并提供可用 Redis。按需启动 Celery Worker 并配置 broker、backend。
 
 ## 模型和迁移
 
@@ -1100,10 +1090,6 @@ class BaseConfig(BaseSettings):
 
     SENSITIVE_HEADERS: str = "authorization,cookie,set-cookie,x-api-key"
 
-    SCHEDULER_ENABLED: bool = False
-    SCHEDULER_LOCK_TTL: int = 60
-    SCHEDULER_LOCK_FILE: Optional[str] = None
-
     @property
     def ENV_NAME(self) -> str:
         """返回当前环境的规范名称。"""
@@ -1275,12 +1261,6 @@ class Environment(StrEnum):
     PRODUCTION = "production"
 
 
-class TriggerType(StrEnum):
-    date = "date"
-    interval = "interval"
-    cron = "cron"
-
-
 class LoginType(StrEnum):
     single = "single"
     many = "many"
@@ -1382,7 +1362,6 @@ from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
-from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
 
@@ -1414,24 +1393,6 @@ async def _init_redis() -> None:
     pool = await create_redis_connection_pool()
     await pool.ping()
     logger.info(">>> Redis 连接池初始化完成")
-
-
-async def _init_scheduler() -> None:
-    """加载并启动定时任务调度器。"""
-    started = await scheduler_init(project_config)
-    if started:
-        logger.info(">>> 定时任务初始化完成（已获取调度锁）")
-    else:
-        logger.info(">>> 定时任务跳过启动（由其他进程持有调度锁）")
-
-
-async def _shutdown_scheduler() -> None:
-    """关闭已启动的调度器并释放调度锁。"""
-    try:
-        await scheduler_shutdown()
-        logger.info(">>> 定时任务已关闭")
-    except Exception:
-        logger.exception(">>> 定时任务关闭失败")
 
 
 async def _shutdown_redis() -> None:
@@ -1467,11 +1428,8 @@ async def startup_event(app: FastAPI) -> None:
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()
-        if project_config.SCHEDULER_ENABLED:
-            await _init_scheduler()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
-        await _shutdown_scheduler()
         await _shutdown_redis()
         await _shutdown_db()
         raise
@@ -1481,7 +1439,6 @@ async def shutdown_event(app: FastAPI) -> None:
     """应用关闭事件"""
 
     logger.info(">>> shutdown")
-    await _shutdown_scheduler()
     await _shutdown_redis()
     await _shutdown_db()
 
@@ -2175,9 +2132,8 @@ write_file "$TARGET_DIR/app/models/__init__.py" <<'SCAFFOLD_EOF'
 
 # 新增模型后，请在这里导入，供 Alembic 自动发现
 from app.models.admin import Admin
-from app.models.aps_task import ApsTask
 
-__all__ = ["Admin", "ApsTask"]
+__all__ = ["Admin"]
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/app/models/admin.py" <<'SCAFFOLD_EOF'
@@ -2227,34 +2183,6 @@ class Admin(CustomBaseModel):
     async def verify_password(self, raw_password: str):
         """异步校验当前用户的原始密码。"""
         return await async_verify_password(raw_password, self.password)
-SCAFFOLD_EOF
-
-write_file "$TARGET_DIR/app/models/aps_task.py" <<'SCAFFOLD_EOF'
-# -*- coding: utf-8 -*-
-# @Time    : @@CURRENT_TIME@@
-# @Author  : @@AUTHOR@@
-# @File    : aps_task.py
-
-from sqlalchemy import JSON, String
-from sqlalchemy.orm import Mapped, mapped_column
-
-from app.models.base import CustomBaseModel
-
-
-class ApsTask(CustomBaseModel):
-    __table_name__ = "aps_tasks"
-    __table_args__ = (
-        {
-            "comment": "定时任务表",
-        },
-    )
-
-    task_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="任务id")
-    trigger_type: Mapped[str] = mapped_column(String(16), nullable=False, comment="触发器类型:date;interval;cron")
-    trigger_param: Mapped[dict] = mapped_column(JSON, nullable=False, comment="触发器参数")
-    task_function_name: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="任务函数名称")
-    task_function_args: Mapped[list] = mapped_column(JSON, nullable=False, default=list, comment="任务参数:args")
-    task_function_kwargs: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, comment="任务参数:kwargs")
 SCAFFOLD_EOF
 
 write_file "$TARGET_DIR/app/models/base.py" <<'SCAFFOLD_EOF'
@@ -2596,374 +2524,6 @@ celery_app.conf.update(
 )
 SCAFFOLD_EOF
 
-write_file "$TARGET_DIR/app/tasks/scheduler.py" <<'SCAFFOLD_EOF'
-# -*- coding: utf-8 -*-
-# @Time    : @@CURRENT_TIME@@
-# @Author  : @@AUTHOR@@
-# @File    : scheduler.py
-
-import asyncio
-from contextlib import suppress
-from datetime import datetime
-import os
-from pathlib import Path
-import secrets
-import socket
-import tempfile
-
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
-import pytz
-
-from apscheduler.jobstores.base import ConflictingIdError
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.schedulers.base import SchedulerNotRunningError
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.date import DateTrigger
-from apscheduler.triggers.interval import IntervalTrigger
-from loguru import logger
-from sqlalchemy import select
-
-from app.core.config import get_config
-from app.core.enums import TriggerType
-from app.db.redis_client import get_redis_pool
-from app.db.session import AsyncSessionLocal
-from app.models.aps_task import ApsTask
-from app.tasks import tasks as TaskDict
-
-scheduler = AsyncIOScheduler()
-
-_REDIS_LOCK_RENEW_SCRIPT = """
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-    return redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
-end
-return 0
-"""
-
-_REDIS_LOCK_RELEASE_SCRIPT = """
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-    return redis.call("DEL", KEYS[1])
-end
-return 0
-"""
-
-
-def _stop_scheduler() -> bool:
-    """在调度器处于运行状态时停止调度，并返回是否执行了停止操作。"""
-    if getattr(scheduler, "running", False):
-        with suppress(SchedulerNotRunningError):
-            scheduler.shutdown(wait=False)
-        return True
-    return False
-
-
-class SchedulerLock:
-    def __init__(self) -> None:
-        """初始化多 Worker 定时任务调度锁状态。"""
-        self._mode: str | None = None
-        self._lock_key: str | None = None
-        self._lock_token: str | None = None
-        self._lock_ttl: int = 60
-        self._renew_task: asyncio.Task | None = None
-        self._lock_file = None
-
-    async def acquire(self, *, use_redis: bool, app_name: str, lock_ttl: int = 60, lock_file: str | None = None) -> bool:
-        """按运行模式抢占分布式 Redis 锁或本机文件锁，防止多 Worker 重复调度。"""
-        if self._mode is not None:
-            return True
-
-        if use_redis:
-            ttl = max(int(lock_ttl), 15)
-            lock_key = f"{app_name}:scheduler:leader"
-            lock_token = f"{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(8)}"
-            pool = await get_redis_pool()
-            acquired = await pool.set(lock_key, lock_token, nx=True, ex=ttl)
-            if not acquired:
-                return False
-            self._mode = "redis"
-            self._lock_key = lock_key
-            self._lock_token = lock_token
-            self._lock_ttl = ttl
-            self._renew_task = asyncio.create_task(self._renew_loop())
-            return True
-
-        path = Path(lock_file) if lock_file else Path(tempfile.gettempdir()) / f"{app_name}_scheduler.lock"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fp = path.open("a+", encoding="utf-8")
-        if fcntl is not None:
-            try:
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fp.close()
-                return False
-        fp.seek(0)
-        fp.truncate()
-        fp.write(f"{os.getpid()}\n")
-        fp.flush()
-        self._mode = "file"
-        self._lock_file = fp
-        return True
-
-    async def _renew_loop(self) -> None:
-        """定期续期 Redis 调度锁，锁失效时立即停止本地调度器以避免脑裂。"""
-        interval = max(self._lock_ttl / 3, 5)
-        while self._mode == "redis":
-            await asyncio.sleep(interval)
-            try:
-                pool = await get_redis_pool()
-                renewed = await pool.eval(_REDIS_LOCK_RENEW_SCRIPT, 1, self._lock_key, self._lock_token, self._lock_ttl)
-                if not renewed:
-                    logger.warning("定时任务调度锁已失效，自动停止当前进程调度器")
-                    self._mode = None
-                    self._lock_key = None
-                    self._lock_token = None
-                    _stop_scheduler()
-                    return
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("续期定时任务调度锁失败")
-
-    async def release(self) -> None:
-        """取消续期任务并释放已持有的 Redis 锁或本机文件锁。"""
-        renew_task = self._renew_task
-        self._renew_task = None
-        if renew_task is not None:
-            renew_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await renew_task
-
-        if self._mode == "redis" and self._lock_key and self._lock_token:
-            lock_key = self._lock_key
-            lock_token = self._lock_token
-            self._mode = None
-            self._lock_key = None
-            self._lock_token = None
-            try:
-                pool = await get_redis_pool()
-                await pool.eval(_REDIS_LOCK_RELEASE_SCRIPT, 1, lock_key, lock_token)
-            except Exception:
-                logger.exception("释放 Redis 定时任务调度锁失败")
-        elif self._mode == "file" and self._lock_file is not None:
-            fp = self._lock_file
-            self._mode = None
-            self._lock_file = None
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-            finally:
-                fp.close()
-        else:
-            self._mode = None
-            self._lock_key = None
-            self._lock_token = None
-
-
-scheduler_lock = SchedulerLock()
-
-
-class TriggerHandler:
-    def __init__(
-        self,
-        task_id: str,
-        trigger_type: TriggerType,
-        trigger_time: str = None,
-        interval_kw: dict = None,
-        cron_expression: str = None,
-        timezone=pytz.timezone("Asia/Shanghai"),
-        task_function_name: str = None,
-        skip_function_check: bool = False,
-        task_function=None,
-        task_function_args: list = None,
-        task_function_kwargs: dict = None,
-    ):
-        """保存任务标识、触发配置、执行函数和调用参数。"""
-        self.task_id = task_id
-        self.trigger_type = trigger_type
-        self.trigger = None
-        self.trigger_param = {}
-        self.trigger_time = trigger_time
-        self.interval_kw = interval_kw
-        self.cron_expression = cron_expression
-        self.timezone = timezone
-        self.task_function_name = task_function_name
-        self.skip_function_check = skip_function_check
-        self.task_function = task_function
-        self.task_function_args = task_function_args
-        self.task_function_kwargs = task_function_kwargs
-
-    def date_trigger(self):
-        """校验一次性执行时间并构建日期触发器。"""
-        if not self.trigger_time:
-            raise TypeError("DateTrigger 缺少 trigger_time")
-
-        run_date = datetime.strptime(self.trigger_time, "%Y-%m-%d %H:%M:%S")
-        trigger = DateTrigger(run_date=run_date, timezone=self.timezone)
-        self.trigger_param = {
-            "trigger_time": run_date,
-        }
-        return trigger
-
-    def interval_trigger(self):
-        """校验间隔参数并构建周期触发器。"""
-        if not isinstance(self.interval_kw, dict):
-            raise TypeError("IntervalTrigger 参数 interval_kw 错误")
-
-        trigger = IntervalTrigger(timezone=self.timezone, **self.interval_kw)
-        self.trigger_param = {
-            "interval_kw": self.interval_kw,
-        }
-        return trigger
-
-    def cron_trigger(self):
-        """校验 Cron 表达式并构建定时触发器。"""
-        if not self.cron_expression:
-            raise TypeError("CronTrigger 缺少 cron_expression")
-
-        trigger = CronTrigger.from_crontab(expr=self.cron_expression, timezone=self.timezone)
-        self.trigger_param = {
-            "cron_expression": self.cron_expression,
-        }
-        return trigger
-
-    def get_trigger(self):
-        """按配置的触发类型构建并保存任务触发器。"""
-        trigger_dict = {
-            TriggerType.date: self.date_trigger,
-            TriggerType.interval: self.interval_trigger,
-            TriggerType.cron: self.cron_trigger,
-        }
-        self.trigger = trigger_dict.get(self.trigger_type)()
-        return self.trigger
-
-    def get_task_function(self):
-        """返回显式传入或按名称查找的任务函数。"""
-        if self.skip_function_check:
-            return self.task_function
-
-        if hasattr(TaskDict, self.task_function_name):
-            self.task_function = getattr(TaskDict, self.task_function_name)
-            return self.task_function
-        raise AttributeError(f"任务函数 '{self.task_function_name}' 不存在")
-
-
-class TaskHandler(TriggerHandler):
-    def add_task(self):
-        """注册任务并返回成功状态及中文结果消息。"""
-        self.get_trigger()
-        self.get_task_function()
-
-        try:
-            scheduler.add_job(self.task_function, trigger=self.trigger, id=self.task_id, args=self.task_function_args, kwargs=self.task_function_kwargs)
-            return True, f"定时任务: {self.task_id} 新增成功"
-        except ConflictingIdError as e:
-            return False, f"定时任务: {self.task_id} 已存在: {e}"
-
-    def update_task(self):
-        """删除旧任务后重新注册，并返回更新结果。"""
-        remove_result, remove_message = self.remove_task(task_id=self.task_id)
-        add_result, add_message = self.add_task()
-        del remove_message, add_message
-
-        if not remove_result or not add_result:
-            return False, f"定时任务: {self.task_id} 更新失败"
-        return True, f"定时任务: {self.task_id} 更新成功"
-
-    @classmethod
-    def remove_task(cls, task_id):
-        """按任务 ID 删除已注册任务并返回结果。"""
-        if scheduler.get_job(task_id):
-            scheduler.remove_job(task_id)
-            return True, f"定时任务: {task_id} 删除成功"
-        return False, f"定时任务: {task_id} 不存在"
-
-    @classmethod
-    def get_task_state(cls, task_id):
-        """返回指定任务的 ID 与下次执行时间，不存在时返回空字典。"""
-        job = scheduler.get_job(task_id)
-        if job:
-            res = {
-                "id": job.id,
-                "next_run_time": job.next_run_time,
-            }
-            return res
-        return {}
-
-    @staticmethod
-    def get_all_task_states():
-        """返回全部已注册任务的 ID 与下次执行时间。"""
-        all_jobs = scheduler.get_jobs()
-        task_states = []
-        for job in all_jobs:
-            d = {
-                "id": job.id,
-                "next_run_time": job.next_run_time,
-            }
-            task_states.append(d)
-        return task_states
-
-
-async def scheduler_init(config=None) -> bool:
-    """抢占多 Worker 调度锁后加载数据库任务并启动调度器。"""
-    if getattr(scheduler, "running", False):
-        return True
-
-    settings = config or get_config()
-    acquired = await scheduler_lock.acquire(
-        use_redis=settings.REDIS_ENABLED,
-        app_name=settings.APP_NAME,
-        lock_ttl=settings.SCHEDULER_LOCK_TTL,
-        lock_file=settings.SCHEDULER_LOCK_FILE,
-    )
-    if not acquired:
-        logger.info("未获取到定时任务调度锁，当前进程跳过启动调度器")
-        return False
-
-    try:
-        async with AsyncSessionLocal() as db:
-            stmt = select(ApsTask).where(ApsTask.is_deleted == 0)
-            tasks = (await db.execute(stmt)).scalars().all()
-
-        for task in tasks:
-            task_id = task.task_id
-            trigger_type = task.trigger_type
-            trigger_param: dict = task.trigger_param
-            task_function_name = task.task_function_name
-            task_function_args = task.task_function_args
-            task_function_kwargs = task.task_function_kwargs
-
-            if trigger_param:
-                task_handler = TaskHandler(
-                    task_id=task_id,
-                    trigger_type=trigger_type,
-                    task_function_name=task_function_name,
-                    task_function_args=task_function_args,
-                    task_function_kwargs=task_function_kwargs,
-                )
-
-                for k, v in trigger_param.items():
-                    setattr(task_handler, k, v)
-
-                task_handler.add_task()
-
-        scheduler.start()
-        return True
-    except Exception:
-        await scheduler_shutdown()
-        raise
-
-
-async def scheduler_shutdown() -> None:
-    """停止已运行的调度器并释放调度锁。"""
-    stopped = _stop_scheduler()
-    if stopped:
-        await asyncio.sleep(0)
-    await scheduler_lock.release()
-SCAFFOLD_EOF
-
 write_file "$TARGET_DIR/app/tasks/tasks.py" <<'SCAFFOLD_EOF'
 # -*- coding: utf-8 -*-
 # @Time    : @@CURRENT_TIME@@
@@ -3213,29 +2773,10 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         comment="用户表",
     )
-    op.create_table(
-        "@@TABLE_PREFIX@@aps_tasks",
-        sa.Column("id", sa.Integer(), autoincrement=True, nullable=False, comment="主键 ID"),
-        sa.Column("task_id", sa.String(length=64), nullable=False, comment="任务id"),
-        sa.Column("trigger_type", sa.String(length=16), nullable=False, comment="触发器类型:date;interval;cron"),
-        sa.Column("trigger_param", sa.JSON(), nullable=False, comment="触发器参数"),
-        sa.Column("task_function_name", sa.String(length=255), nullable=True, comment="任务函数名称"),
-        sa.Column("task_function_args", sa.JSON(), nullable=False, comment="任务参数:args"),
-        sa.Column("task_function_kwargs", sa.JSON(), nullable=False, comment="任务参数:kwargs"),
-        sa.Column("create_time", sa.DateTime(timezone=True), nullable=False, comment="创建时间"),
-        sa.Column("update_time", sa.DateTime(timezone=True), nullable=False, comment="更新时间"),
-        sa.Column("create_timestamp", sa.BigInteger(), nullable=False, comment="创建时间戳"),
-        sa.Column("update_timestamp", sa.BigInteger(), nullable=False, comment="更新时间戳"),
-        sa.Column("is_deleted", sa.BigInteger(), nullable=True, comment="逻辑删除标识"),
-        sa.Column("status", sa.BigInteger(), nullable=True, comment="状态(通用字段)"),
-        sa.PrimaryKeyConstraint("id"),
-        comment="定时任务表",
-    )
 
 
 def downgrade() -> None:
     """回退本次结构变更。"""
-    op.drop_table("@@TABLE_PREFIX@@aps_tasks")
     op.drop_table("@@TABLE_PREFIX@@admin")
 SCAFFOLD_EOF
 
@@ -3248,7 +2789,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "alembic>=1.14.1",
-  "apscheduler>=3.10.4",
   "httpx>=0.27.2",
   "bcrypt>=4.2.0",
   "celery>=5.4.0",
@@ -3359,7 +2899,6 @@ def app(database, monkeypatch):
     """为每次应用生命周期提供独立连接池。"""
     monkeypatch.setattr(session, "engine", create_async_engine(f"sqlite+aiosqlite:///{database}"))
     monkeypatch.setattr(project_config, "REDIS_ENABLED", False)
-    monkeypatch.setattr(project_config, "SCHEDULER_ENABLED", False)
     monkeypatch.setattr(project_config, "DEBUG", True)
     monkeypatch.setattr(project_config, "DOCS_ENABLE", True)
     return create_app()
@@ -3449,7 +2988,6 @@ write_file "$TARGET_DIR/tests/test_runtime.py" <<'SCAFFOLD_EOF'
 import asyncio
 import json
 import threading
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -3460,7 +2998,6 @@ from app.core import config, lifespan, password, security
 from app.db import redis_client, session
 from app.main import create_app
 from app.models.admin import Admin
-from app.tasks import scheduler as scheduler_module
 
 
 def test_missing_schema(tmp_path, monkeypatch):
@@ -3555,16 +3092,6 @@ class _FakeRedis:
                 removed += 1
         return removed
 
-    async def eval(self, script, numkeys, *args):
-        """模拟锁续期与锁释放 Lua 脚本的原子语义。"""
-        del numkeys
-        lock_key, lock_token = args[0], args[1]
-        if self.values.get(lock_key) != lock_token:
-            return 0
-        if "DEL" in script:
-            del self.values[lock_key]
-        return 1
-
 
 def test_single_login_revokes_without_keys(monkeypatch):
     """验证单端登录通过 Set 索引撤销全部旧令牌，且不触发 Redis KEYS 扫描。"""
@@ -3626,58 +3153,6 @@ def test_admin_password_runs_in_worker_thread(monkeypatch):
         assert await admin.verify_password("WrongPass!") is False
         assert len(worker_threads) == 3
         assert all(tid != loop_thread for tid in worker_threads)
-
-    asyncio.run(run())
-
-
-def test_scheduler_file_lock_excludes_second_worker(tmp_path):
-    """验证未启用 Redis 时本机文件锁阻止第二个 Worker 重复启动调度器。"""
-    lock_file = str(tmp_path / "scheduler.lock")
-
-    async def run():
-        """模拟两个本地 Worker 竞争和释放文件锁。"""
-        first = scheduler_module.SchedulerLock()
-        second = scheduler_module.SchedulerLock()
-        try:
-            assert await first.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is True
-            assert await second.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is False
-            await first.release()
-            assert await second.acquire(use_redis=False, app_name="demo", lock_file=lock_file) is True
-        finally:
-            await first.release()
-            await second.release()
-
-    asyncio.run(run())
-
-
-def test_scheduler_redis_lock_excludes_second_worker(monkeypatch):
-    """验证启用 Redis 时分布式调度锁互斥，且未抢到锁的 Worker 跳过启动调度器。"""
-    fake_redis = _FakeRedis()
-    monkeypatch.setattr(redis_client, "redis_pool", fake_redis)
-    monkeypatch.setattr(scheduler_module, "scheduler_lock", scheduler_module.SchedulerLock())
-
-    async def run():
-        """模拟两个分布式 Worker 竞争 Redis 锁及调度器初始化跳过逻辑。"""
-        leader = scheduler_module.SchedulerLock()
-        follower = scheduler_module.SchedulerLock()
-        settings = SimpleNamespace(
-            REDIS_ENABLED=True,
-            APP_NAME="demo",
-            SCHEDULER_LOCK_TTL=30,
-            SCHEDULER_LOCK_FILE=None,
-        )
-        try:
-            assert await leader.acquire(use_redis=True, app_name="demo", lock_ttl=30) is True
-            assert await follower.acquire(use_redis=True, app_name="demo", lock_ttl=30) is False
-            assert await scheduler_module.scheduler_init(settings) is False
-            assert getattr(scheduler_module.scheduler, "running", False) is False
-
-            await leader.release()
-            assert await follower.acquire(use_redis=True, app_name="demo", lock_ttl=30) is True
-        finally:
-            await leader.release()
-            await follower.release()
-            await scheduler_module.scheduler_shutdown()
 
     asyncio.run(run())
 SCAFFOLD_EOF

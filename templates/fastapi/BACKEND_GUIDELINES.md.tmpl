@@ -33,7 +33,7 @@ app/
 ├── models/         # ORM 模型层：持久化模型定义（可按业务领域分子目录）
 ├── schemas/        # Pydantic 契约层：请求与响应模型（可按业务领域分子目录）
 ├── services/       # 业务逻辑层：事务控制、复杂查询、第三方交互
-├── tasks/          # 定时任务（APScheduler）与异步任务队列（Celery）
+├── tasks/          # 异步任务队列（Celery）与后台任务定义
 └── utils/          # 通用无状态工具函数
 ```
 
@@ -98,7 +98,7 @@ def fetch_items(ids: List[int], tag: Optional[str] = None) -> Dict[str, Any]:
 - **分组顺序**：严格分为三组，组间空一行，组内按字母序排列：
   1. Python 标准库（`import os`, `from pathlib import Path`）
   2. 第三方库（`from fastapi import Depends`, `from sqlalchemy import String`）
-  3. 本项目内模块（`from app.core.enums import TriggerType`）
+  3. 本项目内模块（`from app.core.enums import LoginType`）
 - **绝对导入优先**：项目内一律使用以 `app.` 开头的绝对导入，禁止使用多层级相对导入（如 `from ...models import X`）。
 - **延迟导入**：应用内导入默认写在文件头。确需在函数内或条件分支中导入 `app` 模块以打破循环依赖时，在上一行写 `# 延迟导入：原因`。
 - **私有符号隔离**：禁止从其他模块导入以下划线开头的名称；需要跨模块复用时改为公开名称（在本模块内使用 `as _别名` 重命名不受限）。
@@ -188,8 +188,8 @@ class Admin(CustomBaseModel):
 **有限业务取值必须使用统一枚举。**
 
 - 跨模块复用的类型、状态、角色、可见性、能力、策略等统一在 `app/core/enums.py` 按业务领域定义，字符串值继承 `enum.StrEnum`。当枚举数量增多时，可拆分为 `app/core/enums/<领域>.py` 并在 `app/core/enums/__init__.py` 显式导入与维护 `__all__`。
-- 调用方统一从 `app.core.enums` 导入，例如 `from app.core.enums import TriggerType`。
-- Schema 类型与默认值、服务分支、授权判断、状态转换及 ORM 默认值引用枚举成员，禁止新增 `trigger_type == "cron"`、`visibility == "public"` 等散落的魔法字符串（Magic String）。
+- 调用方统一从 `app.core.enums` 导入，例如 `from app.core.enums import LoginType`。
+- Schema 类型与默认值、服务分支、授权判断、状态转换及 ORM 默认值引用枚举成员，禁止新增 `login_type == "single"`、`visibility == "public"` 等散落的魔法字符串（Magic String）。
 - 新增取值先修改枚举及对应验证/分支，再补兼容性验证。
 - 不同业务领域即使值相同（如任务和审批的 `running`）也分别建模，避免耦合。
 - 数据库继续保存既有字符串，JSON 对外值保持兼容，不为枚举抽取修改历史迁移。

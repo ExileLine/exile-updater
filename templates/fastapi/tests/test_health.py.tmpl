@@ -50,7 +50,6 @@ def app(database, monkeypatch):
     """为每次应用生命周期提供独立连接池。"""
     monkeypatch.setattr(session, "engine", create_async_engine(f"sqlite+aiosqlite:///{database}"))
     monkeypatch.setattr(project_config, "REDIS_ENABLED", False)
-    monkeypatch.setattr(project_config, "SCHEDULER_ENABLED", False)
     monkeypatch.setattr(project_config, "DEBUG", True)
     monkeypatch.setattr(project_config, "DOCS_ENABLE", True)
     return create_app()

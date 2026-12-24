@@ -18,12 +18,6 @@ class Environment(StrEnum):
     PRODUCTION = "production"
 
 
-class TriggerType(StrEnum):
-    date = "date"
-    interval = "interval"
-    cron = "cron"
-
-
 class LoginType(StrEnum):
     single = "single"
     many = "many"

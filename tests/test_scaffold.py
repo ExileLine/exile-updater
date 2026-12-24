@@ -19,6 +19,8 @@ def test_built_files():
     subprocess.run([sys.executable, ROOT / "tools/build_scaffold.py", "--check"], check=True)
     assert (ROOT / "BACKEND_GUIDELINES.md").exists()
     assert not (ROOT / "backend-coding-standards.md").exists()
+    assert not (ROOT / "app/tasks/scheduler.py").exists()
+    assert not (ROOT / "app/models/aps_task.py").exists()
 
 
 def test_standalone_generation(tmp_path):
@@ -41,6 +43,10 @@ def test_standalone_generation(tmp_path):
     readme_text = (target / "README.md").read_text()
     assert "BACKEND_GUIDELINES.md" in readme_text
     assert "backend-coding-standards.md" not in readme_text
+    assert not (target / "app/tasks/scheduler.py").exists()
+    assert not (target / "app/models/aps_task.py").exists()
+    assert "aps_tasks" not in (target / "migrations/versions/0001.py").read_text()
+    assert "apscheduler" not in (target / "pyproject.toml").read_text()
     stamp = (target / "app/__init__.py").read_text().splitlines()[1].removeprefix("# @Time    : ")
     variables = {
         "PROJECT_NAME": "demo-service",

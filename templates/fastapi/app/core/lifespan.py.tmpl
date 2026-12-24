@@ -16,7 +16,6 @@ from app.core.config import get_config, normalize_env
 from app.core.enums import Environment
 from app.db.redis_client import close_redis_connection_pool, create_redis_connection_pool
 from app.db.session import close_db, init_db
-from app.tasks.scheduler import scheduler_init, scheduler_shutdown
 
 project_config = get_config()
 
@@ -48,24 +47,6 @@ async def _init_redis() -> None:
     pool = await create_redis_connection_pool()
     await pool.ping()
     logger.info(">>> Redis 连接池初始化完成")
-
-
-async def _init_scheduler() -> None:
-    """加载并启动定时任务调度器。"""
-    started = await scheduler_init(project_config)
-    if started:
-        logger.info(">>> 定时任务初始化完成（已获取调度锁）")
-    else:
-        logger.info(">>> 定时任务跳过启动（由其他进程持有调度锁）")
-
-
-async def _shutdown_scheduler() -> None:
-    """关闭已启动的调度器并释放调度锁。"""
-    try:
-        await scheduler_shutdown()
-        logger.info(">>> 定时任务已关闭")
-    except Exception:
-        logger.exception(">>> 定时任务关闭失败")
 
 
 async def _shutdown_redis() -> None:
@@ -101,11 +82,8 @@ async def startup_event(app: FastAPI) -> None:
         await _init_db()
         if project_config.REDIS_ENABLED:
             await _init_redis()
-        if project_config.SCHEDULER_ENABLED:
-            await _init_scheduler()
     except Exception:
         logger.exception("应用启动失败，开始回收资源")
-        await _shutdown_scheduler()
         await _shutdown_redis()
         await _shutdown_db()
         raise
@@ -115,7 +93,6 @@ async def shutdown_event(app: FastAPI) -> None:
     """应用关闭事件"""
 
     logger.info(">>> shutdown")
-    await _shutdown_scheduler()
     await _shutdown_redis()
     await _shutdown_db()
 
